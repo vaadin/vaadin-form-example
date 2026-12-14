@@ -137,15 +137,22 @@ const themeOptions = {
 const hasExportedWebComponents = existsSync(path.resolve(frontendFolder, 'web-component.html'));
 const commercialBannerComponent = path.resolve(frontendFolder, settings.generatedFolder, 'commercial-banner.js');
 const hasCommercialBanner = existsSync(commercialBannerComponent);
+// The JavaScript declared by the @JsDefinition interfaces, generated before the
+// build. Hashed into the stats like the banner above, so that a bundle whose
+// definitions changed is rebuilt instead of running with the functions it was
+// built with.
+const jsDefinitionsFile = path.resolve(frontendFolder, settings.generatedFolder, 'vaadin-js-definitions.js');
+const hasJsDefinitions = existsSync(jsDefinitionsFile);
+const jsDefinitionIdsFile = path.resolve(frontendFolder, settings.generatedFolder, 'vaadin-js-definition-ids.json');
 
 // The browsers that Vaadin supports: Chrome, Edge and Firefox evergreen at the
-// versions current today, Firefox ESR, and Safari 17 in its latest minor
-// version. Vite uses this as the cssTarget as well, and an ES year would map to
-// browsers that are much older than these, which makes Lightning CSS rewrite
-// light-dark() into custom properties that only follow the operating system
-// preference. Keep the old browser check in IndexHtmlRequestHandler in line
+// versions current at release, Firefox 153 ESR, and Safari 17 in its latest
+// minor version. Vite uses this as the cssTarget as well, and an ES year would
+// map to browsers that are much older than these, which makes Lightning CSS
+// rewrite light-dark() into custom properties that only follow the operating
+// system preference. Keep the old browser check in IndexHtmlRequestHandler in line
 // with this list.
-const target = ['chrome152', 'edge152', 'firefox140', 'safari17.6', 'ios17.6'];
+const target = ['chrome158', 'edge158', 'firefox153', 'safari17.6', 'ios17.6'];
 
 // Block debug and trace logs.
 console.trace = () => {};
@@ -222,7 +229,19 @@ function statsExtracterPlugin(): PluginOption {
         const lines = content.split('\n');
         const staticImports = lines
           .filter((line) => line.startsWith('import '))
-          .map((line) => line.substring(line.indexOf("'") + 1, line.lastIndexOf("'")))
+          .map((line) => {
+            // The modules of JavaScript definitions are imported by a string in
+            // double quotes, with the escapes that the build writes undone
+            const single = line.indexOf("'");
+            const double = line.indexOf('"');
+            if (double >= 0 && (single < 0 || double < single)) {
+              const literal = line.substring(double).match(/^"((?:[^"\\]|\\.)*)"/);
+              return literal
+                ? literal[1].replace(/\\(.)/g, (_, c) => (c === 'n' ? '\n' : c === 'r' ? '\r' : c))
+                : '';
+            }
+            return line.substring(single + 1, line.lastIndexOf("'"));
+          })
           .map((line) => (line.includes('?') ? line.substring(0, line.lastIndexOf('?')) : line));
         const dynamicImports = lines
           .filter((line) => line.includes('import('))
@@ -248,6 +267,12 @@ function statsExtracterPlugin(): PluginOption {
         generatedImportsSet
       );
       const generatedImports = Array.from(generatedImportsSet).sort();
+
+      const jsDefinitionIds: { functionIds?: string[]; names?: Record<string, string>; imports?: string[] } =
+        existsSync(jsDefinitionIdsFile) ? JSON.parse(readFileSync(jsDefinitionIdsFile, { encoding: 'utf-8' })) : {};
+      // The modules that JavaScript definitions import are frontend files of
+      // the bundle too, so their content is hashed as for the imports above
+      const hashedImports = generatedImports.concat(jsDefinitionIds.imports ?? []);
 
       const frontendFiles: Record<string, string> = {};
       frontendFiles['index.html'] = createHash('sha256').update(customIndexData.replace(/\r\n/g, '\n'), 'utf8').digest('hex');
@@ -287,7 +312,7 @@ function statsExtracterPlugin(): PluginOption {
         });
 
       // collects frontend resources from the JARs
-      generatedImports
+      hashedImports
         .filter((line: string) => line.includes('generated/jar-resources'))
         .forEach((line: string) => {
           let filename = line.substring(line.indexOf('generated'));
@@ -304,7 +329,7 @@ function statsExtracterPlugin(): PluginOption {
       // collects and hash rest of the Frontend resources excluding files in /generated/ and /themes/
       // and files already in frontendFiles.
       let frontendFolderAlias = "Frontend";
-      generatedImports
+      hashedImports
         .filter((line: string) => line.startsWith(frontendFolderAlias + '/'))
         .filter((line: string) => !line.startsWith(frontendFolderAlias + '/generated/'))
         .filter((line: string) => !line.startsWith(frontendFolderAlias + '/themes/'))
@@ -342,6 +367,18 @@ function statsExtracterPlugin(): PluginOption {
         const fileBuffer = readFileSync(commercialBannerComponent, { encoding: 'utf-8' }).replace(/\r\n/g, '\n');
         frontendFiles[settings.generatedFolder + '/commercial-banner.js'] = createHash('sha256').update(fileBuffer, 'utf8').digest('hex');
       }
+      if (hasJsDefinitions) {
+        const fileBuffer = readFileSync(jsDefinitionsFile, { encoding: 'utf-8' }).replace(/\r\n/g, '\n');
+        frontendFiles[settings.generatedFolder + '/vaadin-js-definitions.js'] = createHash('sha256')
+          .update(fileBuffer, 'utf8')
+          .digest('hex');
+      }
+      // The identifier of a function is a hash of its JavaScript, so listing
+      // them lets a build tell whether the bundle carries every function it
+      // needs, even when the bundle carries more. TaskGenerateJsDefinitions
+      // writes them next to the file it generates, with the names that a
+      // development bundle gives them. Without the list, the build compares
+      // the whole file instead.
 
       const themeJsonContents: Record<string, string> = {};
       const themesFolder = path.resolve(jarResourcesFolder, 'themes');
@@ -369,6 +406,8 @@ function statsExtracterPlugin(): PluginOption {
         npmModules: npmModuleAndVersion,
         bundleImports: generatedImports,
         frontendHashes: frontendFiles,
+        jsDefinitionFunctionIds: jsDefinitionIds.functionIds,
+        jsDefinitionNames: jsDefinitionIds.names,
         themeJsonContents: themeJsonContents,
         pwaOfflinePath: settings.offlinePath,
         pwaOfflineEnabled: settings.offlineEnabled,
@@ -482,12 +521,19 @@ function showRecompileReason(): PluginOption {
   };
 }
 
-const DEV_MODE_START_REGEXP = /\/\*[\*!]\s+vaadin-dev-mode:start/;
-const DEV_MODE_CODE_REGEXP = /\/\*[\*!]\s+vaadin-dev-mode:start([\s\S]*)vaadin-dev-mode:end\s+\*\*\//i;
+// Lazy, so that each comment of a module with more than one is matched
+// on its own
+const DEV_MODE_CODE_REGEXP = /\/\*[\*!]\s+vaadin-dev-mode:start([\s\S]*?)vaadin-dev-mode:end\s+\*\*\//dgi;
 
-function preserveUsageStats() {
+/**
+ * Takes the code of the usage statistics out of its vaadin-dev-mode comments.
+ * Left in the comment, the code is run with `new Function` when the page
+ * loads, which a Content Security Policy without 'unsafe-eval' blocks. Out of
+ * it, the function runs as it is, still only in development mode.
+ */
+function uncommentUsageStats() {
   return {
-    name: 'vaadin:preserve-usage-stats',
+    name: 'vaadin:uncomment-usage-stats',
 
     // A hook that returns code must return a sourcemap for it as well, or
     // return null to leave the module as it is. Code without a map makes the
@@ -498,22 +544,17 @@ function preserveUsageStats() {
         return null;
       }
 
-      const expectedComment = '/*! vaadin-dev-mode:start';
-      const magicString = new MagicString(src).replace(DEV_MODE_START_REGEXP, expectedComment);
+      const magicString = new MagicString(src);
+      for (const match of src.matchAll(DEV_MODE_CODE_REGEXP)) {
+        const [commentStart, commentEnd] = match.indices![0];
+        const [codeStart, codeEnd] = match.indices![1];
+        magicString.remove(commentStart, codeStart).remove(codeEnd, commentEnd);
+      }
       if (!magicString.hasChanged()) {
-        if (!src.includes(expectedComment)) {
-          console.error('vaadin-dev-mode:start tag not found');
-        }
+        console.error('vaadin-dev-mode comment not found in ' + id);
         return null;
       }
-
-      const code = magicString.toString();
-      if (!code.match(DEV_MODE_CODE_REGEXP)) {
-        console.error('New comment fails to match original regexp');
-        return null;
-      }
-
-      return { code, map: magicString.generateMap({ hires: true }) };
+      return { code: magicString.toString(), map: magicString.generateMap({ hires: true }) };
     }
   };
 }
@@ -613,7 +654,7 @@ export const vaadinConfig: UserConfigFn = (env) => {
       devMode && showRecompileReason(),
       
       !devMode && statsExtracterPlugin(),
-      !productionMode && preserveUsageStats(),
+      !productionMode && uncommentUsageStats(),
       themePlugin({ devMode }),
       postcssLit({
         include: ['**/*.css', /.*\/.*\.css\?.*/],
@@ -714,9 +755,13 @@ export const vaadinConfig: UserConfigFn = (env) => {
             const scripts = [];
 
             if (devMode) {
+              // Reloads when the dev server is not ready yet, for example
+              // after a restart. An inline script gets the nonce of the page,
+              // unlike an onerror attribute, which a Content Security Policy
+              // blocks. Vite resolves the URL of the import as it does a src.
               scripts.push({
                 tag: 'script',
-                attrs: { type: 'module', src: `/generated/vite-devmode.ts`, onerror: "document.location.reload()" },
+                children: "import('/generated/vite-devmode.ts').catch(() => document.location.reload());",
                 injectTo: 'head'
               });
             }
